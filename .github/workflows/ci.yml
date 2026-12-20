@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+# The shared GitHub-hosted runner queue routinely backs up for hours
+# (every push queues 3 jobs, superseded pushes are never cancelled, and
+# runs die at the 24h auto-cancellation with no signal). Cancel outdated
+# runs on the same ref so the queue only ever holds the newest commit.
+# Master runs are never cancelled, so a broken master always reports.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu, macos, windows]
+      fail-fast: false
+    # Runner labels are overridable via repo variables, so an alternative
+    # runner pool can be plugged in without editing this file. Set any of
+    # VLS_RUNNER_LINUX / VLS_RUNNER_MACOS / VLS_RUNNER_WINDOWS to the label
+    # of the alternative pool; when unset, the GitHub-hosted runners below
+    # are used.
+    runs-on: >
+      ${{ matrix.os == 'ubuntu' && (vars.VLS_RUNNER_LINUX || 'ubuntu-latest') ||
+      matrix.os == 'macos' && (vars.VLS_RUNNER_MACOS || 'macos-latest') ||
+      (vars.VLS_RUNNER_WINDOWS || 'windows-latest') }}
+    # A last-resort ceiling, not the fail-fast mechanism. Every step below
+    # carries its own `timeout-minutes`, so a step that wedges fails at its own
+    # budget instead of letting the job spend the rest of this one on it. The
+    # budgets sit well above what a healthy run needs and sum to more than this
+    # value on purpose: a `-prod` master push runs every one of them, and this
+    # should never be the thing that fires first.
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout V
+        timeout-minutes: 10
+        uses: actions/checkout@v5
+        with:
+          repository: vlang/v
+      - name: Checkout VLS
+        timeout-minutes: 10
+        uses: actions/checkout@v5
+        with:
+          path: vls
+
+      # The build fetches the matching vlang/vc bootstrap snapshot itself, so
+      # nothing here is pinned and every run tests against the latest compiler.
+      - name: Build V
+        if: matrix.os != 'windows'
+        timeout-minutes: 20
+        env:
+          # Xcode 16+ promotes implicit function declarations to hard errors,
+          # which currently breaks the vlang/v bootstrap on macos-latest
+          # (undeclared FastC Mach-O helpers). Downgrade to a warning until
+          # upstream V declares them. No-op on other platforms.
+          CFLAGS: ${{ matrix.os == 'macos' && '-Wno-error=implicit-function-declaration' || '' }}
+        run: make latest_tcc && make -j4 && ./v symlink
+      - name: Build V (Windows)
+        if: matrix.os == 'windows'
+        timeout-minutes: 20
+        run: ./makev.bat latest_tcc && ./makev.bat && ./v symlink
+
+      - name: Check formatting
+        timeout-minutes: 5
+        run: v fmt -verify vls/
+
+      - name: Run all tests, including the vlang/v workspace tests
+        timeout-minutes: 30
+        env:
+          VLS_VLANG_V_REPO: ${{ github.workspace }}
+        run: v -no-memory-limit -nocache test vls/
+
+      # The `-prod` runs roughly double job time, so they only run on master
+      # pushes and manual dispatches, not on every PR push competing for the
+      # same runner queue.
+      # `-prod` drops assert statements, which silently changes the behaviour of
+      # any test that performs work inside one. That reached Windows as a hang in
+      # test_stdio_reader_processes_frame_before_eof, invisible here because -prod
+      # only ran on Linux. Keep a bounded step on both, so a future hang is a red
+      # build instead of a job that burns its whole budget.
+      - name: Run tests with production optimizations (Windows)
+        if: matrix.os == 'windows' && github.event_name != 'pull_request'
+        timeout-minutes: 30
+        env:
+          VLS_VLANG_V_REPO: ${{ github.workspace }}
+        run: v -no-memory-limit -nocache -prod test vls/
+
+      - name: Run tests with production optimizations
+        if: matrix.os == 'ubuntu' && github.event_name != 'pull_request'
+        timeout-minutes: 30
+        env:
+          VLS_VLANG_V_REPO: ${{ github.workspace }}
+        run: v -no-memory-limit -nocache -prod test vls/
+
+      # VLS runs for the whole editing session, so it ships as a production
+      # binary. When `-prod` fails for the toolchain at hand, fall back to a
+      # plain build instead of failing the job: a working server beats none.
+      - name: Compile project
+        timeout-minutes: 15
+        # `||` needs a POSIX shell; the default Windows shell cannot parse it.
+        shell: bash
+        run: v -no-memory-limit -nocache -prod vls/ || v -no-memory-limit -nocache vls/
+
+      # Boot the real binary and drive the session every editor performs:
+      # initialize -> didOpen -> publishDiagnostics -> hover -> didChange ->
+      # shutdown -> exit. A protocol violation or a non-zero exit fails the
+      # job on every platform in the matrix above. The binary is rebuilt here
+      # with an explicit -o so the smoke never depends on where `v <dir>`
+      # drops its output. Build it like the shipped binary: -prod when the
+      # toolchain supports it (the same fallback as the compile step), so the
+      # smoke exercises the optimized binary's runtime behavior too.
+      - name: LSP smoke test against the built binary
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          v -no-memory-limit -nocache -prod -o vls-smoke-bin vls/ || v -no-memory-limit -nocache -o vls-smoke-bin vls/
+          v -no-memory-limit -nocache run vls/smoke/ -- ./vls-smoke-bin

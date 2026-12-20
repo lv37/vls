@@ -18,3 +18,4 @@ vls
 **/out/
 **/*.tsbuildinfo
 **/*.vsix
+vls.exe
